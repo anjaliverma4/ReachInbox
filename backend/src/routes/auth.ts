@@ -64,6 +64,21 @@ async function upsertGoogleUser(payload: {
   return user;
 }
 
+function getSessionCookieOptions() {
+  const isProdHttps =
+    env.NODE_ENV === 'production' && env.BACKEND_URL.startsWith('https://');
+  const frontendHost = new URL(env.FRONTEND_URL).hostname;
+  const backendHost = new URL(env.BACKEND_URL).hostname;
+  const isCrossOriginProd = isProdHttps && frontendHost !== backendHost;
+
+  return {
+    httpOnly: true,
+    sameSite: (isCrossOriginProd ? 'none' : 'lax') as 'none' | 'lax',
+    secure: isProdHttps,
+    path: '/',
+  };
+}
+
 function setSessionCookie(res: Response, user: UserRow): string {
   const token = signAuthToken({
     id: user.id,
@@ -73,11 +88,8 @@ function setSessionCookie(res: Response, user: UserRow): string {
   });
 
   res.cookie(AUTH_COOKIE_NAME, token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: env.NODE_ENV === 'production',
+    ...getSessionCookieOptions(),
     maxAge: 7 * 24 * 60 * 60 * 1000,
-    path: '/',
   });
 
   return token;
@@ -97,10 +109,12 @@ authRouter.get('/google', (_req: Request, res: Response) => {
   }
 
   const state = crypto.randomBytes(24).toString('hex');
+  const isProdHttps =
+    env.NODE_ENV === 'production' && env.BACKEND_URL.startsWith('https://');
   res.cookie(OAUTH_STATE_COOKIE, state, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: env.NODE_ENV === 'production',
+    secure: isProdHttps,
     maxAge: 10 * 60 * 1000,
     path: '/',
   });
@@ -136,7 +150,12 @@ authRouter.get('/google/callback', async (req: Request, res: Response) => {
   const state = req.query.state ? String(req.query.state) : '';
   const storedState = req.cookies?.[OAUTH_STATE_COOKIE] as string | undefined;
 
-  res.clearCookie(OAUTH_STATE_COOKIE, { path: '/' });
+  res.clearCookie(OAUTH_STATE_COOKIE, {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: env.NODE_ENV === 'production' && env.BACKEND_URL.startsWith('https://'),
+    path: '/',
+  });
 
   if (!code || !state || !storedState || state !== storedState) {
     res.redirect(`${env.FRONTEND_URL}/login?error=invalid_oauth_state`);
@@ -276,6 +295,6 @@ authRouter.get('/me', requireAuth, async (req: Request, res: Response) => {
 });
 
 authRouter.post('/logout', (_req: Request, res: Response) => {
-  res.clearCookie(AUTH_COOKIE_NAME, { path: '/' });
+  res.clearCookie(AUTH_COOKIE_NAME, getSessionCookieOptions());
   res.json({ ok: true });
 });

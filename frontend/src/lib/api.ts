@@ -54,6 +54,10 @@ export const api = {
     return `${API_BASE}/api/integrations/slack/authorize`;
   },
 
+  getBullBoardUrl(): string {
+    return `${API_BASE}/admin/queues`;
+  },
+
   getMe(): Promise<AuthMeResponse> {
     return request<AuthMeResponse>('/api/auth/me');
   },

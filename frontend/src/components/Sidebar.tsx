@@ -10,6 +10,7 @@ import {
   Unplug,
 } from 'lucide-react';
 import type { EmailTab, Sender, SlackStatus, User } from '../types';
+import { api } from '../lib/api';
 import { Button } from './ui/Button';
 import { Logo } from './Logo';
 
@@ -115,7 +116,7 @@ export function Sidebar({
               </div>
 
               <a
-                href="/admin/queues"
+                href={api.getBullBoardUrl()}
                 target="_blank"
                 rel="noreferrer"
                 className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-[#374151] hover:bg-[#F3F4F6]"
@@ -250,7 +251,7 @@ export function Sidebar({
         </div>
 
         <a
-          href="/admin/queues"
+          href={api.getBullBoardUrl()}
           target="_blank"
           rel="noreferrer"
           className="flex items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-[#6B7280] hover:bg-[#F4F5F7] hover:text-[#111827]"
