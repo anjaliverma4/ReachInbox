@@ -17,7 +17,8 @@ class Es8CompatTransport extends SniffingTransport {
 
 export const esClient = new Client({
   node: env.ELASTICSEARCH_URL,
-  requestTimeout: 5000,
+  requestTimeout: 4000,
+  maxRetries: 0,
   Transport: Es8CompatTransport,
 });
 
@@ -39,48 +40,69 @@ export interface EmailSearchDocument {
 }
 
 let indexInitialized = false;
+let esUnavailableUntil = 0;
+
+export function isEsCooldownActive(): boolean {
+  return Date.now() < esUnavailableUntil;
+}
+
+function markEsUnavailable(): void {
+  esUnavailableUntil = Date.now() + 10_000;
+}
 
 export async function ensureEmailIndex(): Promise<void> {
-  const index = env.ELASTICSEARCH_EMAIL_INDEX;
-  const exists = await esClient.indices.exists({ index });
-
-  if (!exists) {
-    await esClient.indices.create({
-      index,
-      mappings: {
-        properties: {
-          id: { type: 'keyword' },
-          campaignId: { type: 'keyword' },
-          userId: { type: 'keyword' },
-          senderId: { type: 'keyword' },
-          senderEmail: {
-            type: 'text',
-            fields: { keyword: { type: 'keyword' } },
-          },
-          recipientEmail: {
-            type: 'text',
-            fields: { keyword: { type: 'keyword' } },
-          },
-          subject: {
-            type: 'text',
-            fields: { keyword: { type: 'keyword' } },
-          },
-          body: { type: 'text' },
-          status: { type: 'keyword' },
-          scheduledAt: { type: 'date' },
-          sentAt: { type: 'date' },
-          etherealPreviewUrl: { type: 'keyword' },
-          createdAt: { type: 'date' },
-          updatedAt: { type: 'date' },
-        },
-      },
-    });
+  if (isEsCooldownActive()) {
+    throw new Error('Elasticsearch temporarily unavailable (cooldown active)');
   }
 
-  indexInitialized = true;
+  try {
+    const index = env.ELASTICSEARCH_EMAIL_INDEX;
+    const exists = await esClient.indices.exists({ index });
+
+    if (!exists) {
+      await esClient.indices.create({
+        index,
+        mappings: {
+          properties: {
+            id: { type: 'keyword' },
+            campaignId: { type: 'keyword' },
+            userId: { type: 'keyword' },
+            senderId: { type: 'keyword' },
+            senderEmail: {
+              type: 'text',
+              fields: { keyword: { type: 'keyword' } },
+            },
+            recipientEmail: {
+              type: 'text',
+              fields: { keyword: { type: 'keyword' } },
+            },
+            subject: {
+              type: 'text',
+              fields: { keyword: { type: 'keyword' } },
+            },
+            body: { type: 'text' },
+            status: { type: 'keyword' },
+            scheduledAt: { type: 'date' },
+            sentAt: { type: 'date' },
+            etherealPreviewUrl: { type: 'keyword' },
+            createdAt: { type: 'date' },
+            updatedAt: { type: 'date' },
+          },
+        },
+      });
+    }
+
+    indexInitialized = true;
+    esUnavailableUntil = 0;
+  } catch (error) {
+    markEsUnavailable();
+    throw error;
+  }
 }
 
 export async function indexEmailDocument(doc: EmailSearchDocument): Promise<void> {
+  if (isEsCooldownActive()) return;
+
   try {
     if (!indexInitialized) {
       await ensureEmailIndex();
@@ -90,7 +112,9 @@ export async function indexEmailDocument(doc: EmailSearchDocument): Promise<void
       id: doc.id,
       document: doc,
     });
+    esUnavailableUntil = 0;
   } catch (error) {
+    markEsUnavailable();
     console.warn(
       `Elasticsearch index failed for email ${doc.id}:`,
       error instanceof Error ? error.message : error,
@@ -99,7 +123,7 @@ export async function indexEmailDocument(doc: EmailSearchDocument): Promise<void
 }
 
 export async function bulkIndexEmailDocuments(docs: EmailSearchDocument[]): Promise<void> {
-  if (docs.length === 0) return;
+  if (docs.length === 0 || isEsCooldownActive()) return;
 
   try {
     if (!indexInitialized) {
@@ -112,7 +136,9 @@ export async function bulkIndexEmailDocuments(docs: EmailSearchDocument[]): Prom
     ]);
 
     await esClient.bulk({ operations });
+    esUnavailableUntil = 0;
   } catch (error) {
+    markEsUnavailable();
     console.warn(
       `Elasticsearch bulk index failed for ${docs.length} emails:`,
       error instanceof Error ? error.message : error,
@@ -121,15 +147,19 @@ export async function bulkIndexEmailDocuments(docs: EmailSearchDocument[]): Prom
 }
 
 export async function deleteEmailDocument(emailId: string): Promise<void> {
+  if (isEsCooldownActive()) return;
+
   try {
     await esClient.delete({
       index: env.ELASTICSEARCH_EMAIL_INDEX,
       id: emailId,
     });
+    esUnavailableUntil = 0;
   } catch (error) {
     // Ignore 404 if doc wasn't indexed yet
     const statusCode = (error as { meta?: { statusCode?: number } })?.meta?.statusCode;
     if (statusCode !== 404) {
+      markEsUnavailable();
       console.warn(
         `Elasticsearch delete failed for email ${emailId}:`,
         error instanceof Error ? error.message : error,
@@ -158,6 +188,9 @@ export async function searchEmailsInElasticsearch({
   page = 1,
   limit = 25,
 }: SearchEmailsInput): Promise<SearchEmailsResult> {
+  if (isEsCooldownActive()) {
+    throw new Error('Elasticsearch temporarily unavailable (cooldown active)');
+  }
   if (!indexInitialized) {
     await ensureEmailIndex();
   }
@@ -171,37 +204,65 @@ export async function searchEmailsInElasticsearch({
 
   const trimmed = query.trim();
   const escapedWildcard = trimmed.toLowerCase().replace(/([*?\\])/g, '\\$1');
+  const shouldClauses: Record<string, unknown>[] = [
+    {
+      multi_match: {
+        query: trimmed,
+        fields: ['recipientEmail^3', 'subject^2', 'body', 'senderEmail'],
+        type: 'best_fields',
+        fuzziness: 'AUTO',
+      },
+    },
+    {
+      multi_match: {
+        query: trimmed,
+        fields: ['recipientEmail^3', 'subject^2', 'body', 'senderEmail'],
+        type: 'phrase_prefix',
+      },
+    },
+    {
+      wildcard: {
+        'recipientEmail.keyword': {
+          value: `*${escapedWildcard}*`,
+          case_insensitive: true,
+        },
+      },
+    },
+    {
+      wildcard: {
+        'subject.keyword': {
+          value: `*${escapedWildcard}*`,
+          case_insensitive: true,
+        },
+      },
+    },
+    {
+      wildcard: {
+        'senderEmail.keyword': {
+          value: `*${escapedWildcard}*`,
+          case_insensitive: true,
+        },
+      },
+    },
+  ];
+
+  if (!trimmed.includes(' ')) {
+    shouldClauses.push({
+      wildcard: {
+        body: {
+          value: `*${escapedWildcard}*`,
+          case_insensitive: true,
+        },
+      },
+    });
+  }
+
   const must: Record<string, unknown>[] = trimmed
     ? [
         {
           bool: {
             minimum_should_match: 1,
-            should: [
-              {
-                multi_match: {
-                  query: trimmed,
-                  fields: ['recipientEmail^3', 'subject^2', 'body', 'senderEmail'],
-                  type: 'best_fields',
-                  fuzziness: 'AUTO',
-                },
-              },
-              {
-                wildcard: {
-                  'recipientEmail.keyword': {
-                    value: `*${escapedWildcard}*`,
-                    case_insensitive: true,
-                  },
-                },
-              },
-              {
-                wildcard: {
-                  'subject.keyword': {
-                    value: `*${escapedWildcard}*`,
-                    case_insensitive: true,
-                  },
-                },
-              },
-            ],
+            should: shouldClauses,
           },
         },
       ]
@@ -233,6 +294,9 @@ export async function searchEmailsInElasticsearch({
 }
 
 export async function syncAllEmailsToElasticsearch(): Promise<number> {
+  if (isEsCooldownActive()) {
+    throw new Error('Elasticsearch temporarily unavailable (cooldown active)');
+  }
   if (!indexInitialized) {
     await ensureEmailIndex();
   }

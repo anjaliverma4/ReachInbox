@@ -10,6 +10,7 @@ import {
   bulkIndexEmailDocuments,
   deleteEmailDocument,
   EmailSearchDocument,
+  isEsCooldownActive,
   searchEmailsInElasticsearch,
 } from '../services/elasticsearchService';
 import {
@@ -323,8 +324,8 @@ emailsRouter.get('/', async (req: Request, res: Response) => {
         ? ['scheduled', 'processing', 'rate_limited', 'sent', 'failed']
         : ['scheduled', 'processing', 'rate_limited'];
 
-  // Use Elasticsearch when a search query is present
-  if (searchQuery.length > 0) {
+  // Use Elasticsearch when a search query is present and ES is not in cooldown
+  if (searchQuery.length > 0 && !isEsCooldownActive()) {
     try {
       const esResult = await searchEmailsInElasticsearch({
         userId,
@@ -389,7 +390,7 @@ emailsRouter.get('/', async (req: Request, res: Response) => {
        JOIN senders s ON s.id = e.sender_id
        WHERE e.user_id = $1
          AND e.status = ANY($2::text[])
-         AND ($3 = '' OR e.recipient_email ILIKE '%' || $3 || '%' OR e.subject ILIKE '%' || $3 || '%')
+         AND ($3 = '' OR e.recipient_email ILIKE '%' || $3 || '%' OR e.subject ILIKE '%' || $3 || '%' OR e.body ILIKE '%' || $3 || '%')
        ORDER BY ${orderClause}
        LIMIT $4 OFFSET $5`,
       [userId, statuses, searchQuery, limit, offset],
@@ -399,7 +400,7 @@ emailsRouter.get('/', async (req: Request, res: Response) => {
        FROM emails e
        WHERE e.user_id = $1
          AND e.status = ANY($2::text[])
-         AND ($3 = '' OR e.recipient_email ILIKE '%' || $3 || '%' OR e.subject ILIKE '%' || $3 || '%')`,
+         AND ($3 = '' OR e.recipient_email ILIKE '%' || $3 || '%' OR e.subject ILIKE '%' || $3 || '%' OR e.body ILIKE '%' || $3 || '%')`,
       [userId, statuses, searchQuery],
     ),
   ]);
