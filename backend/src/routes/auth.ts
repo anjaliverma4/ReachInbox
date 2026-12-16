@@ -64,22 +64,26 @@ async function upsertGoogleUser(payload: {
   return user;
 }
 
-function getSessionCookieOptions() {
-  const isProdHttps =
-    env.NODE_ENV === 'production' && env.BACKEND_URL.startsWith('https://');
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim();
+  return req.secure || forwardedProto === 'https' || env.BACKEND_URL.startsWith('https://');
+}
+
+function getSessionCookieOptions(req: Request) {
+  const isHttps = isHttpsRequest(req);
   const frontendHost = new URL(env.FRONTEND_URL).hostname;
-  const backendHost = new URL(env.BACKEND_URL).hostname;
-  const isCrossOriginProd = isProdHttps && frontendHost !== backendHost;
+  const requestHost = req.hostname || new URL(env.BACKEND_URL).hostname;
+  const isCrossOriginHttps = isHttps && frontendHost !== requestHost;
 
   return {
     httpOnly: true,
-    sameSite: (isCrossOriginProd ? 'none' : 'lax') as 'none' | 'lax',
-    secure: isProdHttps,
+    sameSite: (isCrossOriginHttps ? 'none' : 'lax') as 'none' | 'lax',
+    secure: isHttps,
     path: '/',
   };
 }
 
-function setSessionCookie(res: Response, user: UserRow): string {
+function setSessionCookie(req: Request, res: Response, user: UserRow): string {
   const token = signAuthToken({
     id: user.id,
     email: user.email,
@@ -88,7 +92,7 @@ function setSessionCookie(res: Response, user: UserRow): string {
   });
 
   res.cookie(AUTH_COOKIE_NAME, token, {
-    ...getSessionCookieOptions(),
+    ...getSessionCookieOptions(req),
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
 
@@ -99,7 +103,7 @@ function setSessionCookie(res: Response, user: UserRow): string {
  * GET /api/auth/google
  * Starts the real Google OAuth 2.0 Authorization Code flow.
  */
-authRouter.get('/google', (_req: Request, res: Response) => {
+authRouter.get('/google', (req: Request, res: Response) => {
   const client = createGoogleOAuthClient();
   if (!client) {
     res.status(500).json({
@@ -109,12 +113,10 @@ authRouter.get('/google', (_req: Request, res: Response) => {
   }
 
   const state = crypto.randomBytes(24).toString('hex');
-  const isProdHttps =
-    env.NODE_ENV === 'production' && env.BACKEND_URL.startsWith('https://');
   res.cookie(OAUTH_STATE_COOKIE, state, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: isProdHttps,
+    secure: isHttpsRequest(req),
     maxAge: 10 * 60 * 1000,
     path: '/',
   });
@@ -153,7 +155,7 @@ authRouter.get('/google/callback', async (req: Request, res: Response) => {
   res.clearCookie(OAUTH_STATE_COOKIE, {
     httpOnly: true,
     sameSite: 'lax',
-    secure: env.NODE_ENV === 'production' && env.BACKEND_URL.startsWith('https://'),
+    secure: isHttpsRequest(req),
     path: '/',
   });
 
@@ -187,7 +189,7 @@ authRouter.get('/google/callback', async (req: Request, res: Response) => {
       avatarUrl: payload.picture ?? null,
     });
 
-    setSessionCookie(res, user);
+    setSessionCookie(req, res, user);
     res.redirect(`${env.FRONTEND_URL}/dashboard`);
   } catch (error) {
     console.error('Google OAuth callback error:', error);
@@ -235,7 +237,7 @@ authRouter.post('/google/credential', async (req: Request, res: Response) => {
       avatarUrl: payload.picture ?? null,
     });
 
-    setSessionCookie(res, user);
+    setSessionCookie(req, res, user);
 
     res.json({
       user: {
@@ -294,7 +296,7 @@ authRouter.get('/me', requireAuth, async (req: Request, res: Response) => {
   });
 });
 
-authRouter.post('/logout', (_req: Request, res: Response) => {
-  res.clearCookie(AUTH_COOKIE_NAME, getSessionCookieOptions());
+authRouter.post('/logout', (req: Request, res: Response) => {
+  res.clearCookie(AUTH_COOKIE_NAME, getSessionCookieOptions(req));
   res.json({ ok: true });
 });
